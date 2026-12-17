@@ -3,8 +3,8 @@
 Outputs:
   fields/step_XXXX.npz, am_iterations.csv, steps.csv, run.log
   (checkpoints live in io.checkpoint).
-They are written when a step is committed.  For live monitoring
-(tools/monitor), live/step_XXXX.npz is rewritten after every AM iteration of
+They are written when a step is committed.  For live monitoring,
+live/step_XXXX.npz is rewritten after every AM iteration of
 the step in progress (LiveRecorder): the iteration scalars and the per-epoch
 losses of the mechanics and phase blocks.  It is never read by the solver.
 """

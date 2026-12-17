@@ -1,7 +1,7 @@
 """Live per-iteration record of the step in progress (io.outputs.LiveRecorder).
 
-The monitor (tools/monitor) reads live/step_XXXX.npz while a step runs; the
-solver never reads it.  These tests pin the file contents and that a real
+A live monitor can read live/step_XXXX.npz while a step runs; the solver
+never reads it.  These tests pin the file contents and that a real
 load step calls the observer once per AM iteration with the block losses.
 """
 
