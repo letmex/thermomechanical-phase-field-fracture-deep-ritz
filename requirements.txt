@@ -1,0 +1,6 @@
+torch==2.5.1
+numpy==1.26.4
+scipy==1.13.1
+gmshparser==0.2.0
+tomli; python_version < "3.11"
+matplotlib==3.7.1   # figures

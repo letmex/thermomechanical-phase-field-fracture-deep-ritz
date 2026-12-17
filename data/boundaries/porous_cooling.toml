@@ -1,0 +1,18 @@
+# Essential boundaries for the porous cooling mesh.
+anchor_xy_mm = [0.0, 0.0]
+heat_source_column = ""
+
+[[dirichlet]]
+field = "v"
+edges = [1, 4, 5, 7]
+column = ""
+
+[[dirichlet]]
+field = "v"
+edges = [3, 6]
+column = ""
+
+[[dirichlet]]
+field = "T"
+edges = [3, 6]
+column = "thermal_T_top_K"

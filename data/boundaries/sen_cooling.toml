@@ -1,0 +1,18 @@
+# Essential boundaries for the single-edge-notched cooling mesh.
+anchor_xy_mm = [0.0, 0.0]
+heat_source_column = ""
+
+[[dirichlet]]
+field = "v"
+edges = [1]
+column = ""
+
+[[dirichlet]]
+field = "v"
+edges = [9]
+column = "mechanics_top_v_mm"
+
+[[dirichlet]]
+field = "T"
+edges = [9]
+column = "thermal_T_top_K"

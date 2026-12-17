@@ -1,0 +1,56 @@
+{
+ "name": "lpanel",
+ "parameters": {
+  "prefix": "lpanel",
+  "size_mm": 0.01,
+  "h_fine_mm": 4.9999999999999996e-05,
+  "h_coarse_mm": 0.0004,
+  "box_mm": [
+   0.0,
+   0.0056,
+   0.00375,
+   0.00675
+  ],
+  "transition_mm": 0.001,
+  "x_load_mm": 0.0094
+ },
+ "curves_by_side": {
+  "bottom": [
+   1
+  ],
+  "corner_v": [
+   2
+  ],
+  "corner_h": [
+   3
+  ],
+  "load": [
+   4
+  ],
+  "right": [
+   5
+  ],
+  "top": [
+   6
+  ],
+  "left": [
+   7
+  ]
+ },
+ "corner_node_present": true,
+ "mesh_statistics": {
+  "vertices": 8844,
+  "triangles": 17484,
+  "edge_um_min_median_max": [
+   0.030919613092655094,
+   0.04999999999999994,
+   0.5493677699496886
+  ],
+  "edge_um_in_box_median_max": [
+   0.04999999999999919,
+   0.06774936751254895
+  ],
+  "edge_in_box_over_l0_median": 0.33333333333332793,
+  "min_angle_deg": 32.39824448138734
+ }
+}

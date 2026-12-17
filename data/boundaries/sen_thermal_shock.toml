@@ -1,0 +1,19 @@
+# Thermal shock: rollers on the bottom and top edges
+# (v = 0, as in SEN cooling) and the top-edge temperature from the schedule.
+anchor_xy_mm = [0.0, 0.0]
+heat_source_column = ""
+
+[[dirichlet]]
+field = "v"
+edges = [1]
+column = ""
+
+[[dirichlet]]
+field = "v"
+edges = [9]
+column = ""
+
+[[dirichlet]]
+field = "T"
+edges = [9]
+column = "thermal_T_top_K"

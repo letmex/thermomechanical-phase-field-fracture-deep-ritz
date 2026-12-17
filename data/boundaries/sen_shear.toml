@@ -1,0 +1,27 @@
+anchor_xy_mm = [0.0, 0.0]
+heat_source_column = ""
+
+[[dirichlet]]
+field = "u"
+edges = [1]
+column = ""
+
+[[dirichlet]]
+field = "u"
+edges = [9]
+column = "mechanics_top_u_mm"
+
+[[dirichlet]]
+field = "v"
+edges = [1]
+column = ""
+
+[[dirichlet]]
+field = "v"
+edges = [9]
+column = ""
+
+[[dirichlet]]
+field = "T"
+edges = [9]
+column = "thermal_T_top_K"

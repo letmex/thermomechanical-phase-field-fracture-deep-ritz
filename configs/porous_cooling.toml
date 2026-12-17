@@ -1,0 +1,91 @@
+# Top-cooled porous plate.
+#
+# Test fixture of the unit and verification tests (not a case of the article):
+# TrainableReLU networks without residual connections, mechanics net 4 x 800,
+# temperature net 4 x 256 with Fourier input, phase net 8 x 256;
+# fixed_load_am_drift_rel = 0.01, fixed_load_am_drift_alpha_floor = 0.01.
+# Relative paths resolve against the project root (the parent of configs/).
+# There are no mode switches: device is a command-line argument.
+
+mesh_file = "data/mesh/porous_plate.msh"
+schedule_file = "data/schedules/top_cooling_200Kps_to_1p40s.csv"
+boundary_file = "data/boundaries/porous_cooling.toml"
+
+# Material (kN/mm^2, mm, kN/mm).
+mat_E = 81.5
+mat_nu = 0.38
+l0 = 1.5e-4
+w1 = 0.016
+gc_I = 2.4e-6
+gcII_factor = 0.9936
+gcII = 2.3846400000000002e-06
+
+# Phase physics.
+eta_residual = 1.0e-5
+tm_eps_r = 1.0e-5
+phase_viscous_etaPF_kN_per_mm2_s = 1.0e-10   # 0.1 Pa*s
+
+# Domain (mm).
+domain_x_min = 0.0
+domain_x_max = 0.01
+domain_y_min = 0.0
+domain_y_max = 0.01
+
+# Networks (TrainableReLU, init coeff 3.0, no residual): mechanics 4 x 800,
+# phase 8 x 256, temperature 4 x 256.
+mechanics_hidden_layers = 4
+mechanics_neurons = 800
+mechanics_init_coeff = 3.0
+mechanics_network_seed = 13
+mechanics_fourier_frequencies = [1.0, 2.0, 4.0]
+phase_hidden_layers = 8
+phase_neurons = 256
+phase_network_seed = 13
+separate_phase_lr = 1.0e-6
+separate_phase_rprop_max_step = 1.0e-5
+separate_phase_epochs = 500
+thermal_hidden_layers = 4
+thermal_neurons = 256
+thermal_fourier_frequencies = [1.0, 2.0, 4.0, 8.0]
+thermal_output_scale_floor_K = 1.0
+thermal_network_seed = 10013
+
+# Thermal physics.
+thermal_alpha_T = 1.89e-5
+thermal_Tref = 773.15
+thermal_initial_K = 773.15
+thermal_k0_W_per_mK = 418.0
+thermal_rho_kg_per_m3 = 1040.0
+thermal_c_J_per_kgK = 170.0
+thermal_conductivity_residual = 1.0e-5
+thermal_damage_conductivity = true
+thermal_energy_scale_floor_W_per_m = 1.0e-12
+
+# Thermal block optimizer (Adam -> RPROP(early stop) -> LBFGS, once per step).
+thermal_adam_epochs = 200
+thermal_adam_lr = 5.0e-4
+n_epochs_RPROP = 100
+thermal_lbfgs_steps = 1
+thermal_lbfgs_max_iter = 100
+optim_rel_tol = 5.0e-7
+
+# Mechanics block optimizer.
+weight_decay = 1.0e-5
+mechanics_rprop_epochs = 400
+mechanics_rprop_lr = 1.0e-8
+mechanics_output_scale_delta_T_floor_K = 0.5
+mechanics_output_scale_factor = 1.0
+
+# Fixed-load AM (convergence tolerances plus the two drift keys).
+fixed_load_am_max_iterations = 300
+fixed_load_am_rel_increment_tol = 1.0e-6
+fixed_load_am_abs_tol_max = 0.002580195665359497
+fixed_load_am_abs_tol_avg = 5.893067617432706e-06
+fixed_load_am_convergence_mode = "rate"
+fixed_load_am_drift_window = 5
+fixed_load_am_drift_rel = 0.01
+fixed_load_am_drift_alpha_floor = 0.01
+fixed_load_am_drive_relax_omega = 1.5
+fixed_load_am_anderson_memory = 5
+fixed_load_am_anderson_window = 5
+fixed_load_am_anderson_check = 3

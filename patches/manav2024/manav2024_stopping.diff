@@ -1,0 +1,1102 @@
+diff --git a/examples/Lpanel_initiation/config.py b/examples/Lpanel_initiation/config.py
+index 5f37953..5d7c9f6 100644
+--- a/examples/Lpanel_initiation/config.py
++++ b/examples/Lpanel_initiation/config.py
+@@ -109,12 +109,28 @@ fine_mesh_file: fine discretization also where crack is expected to propagate.
+ '''
+ coarse_mesh_file = "meshed_geom1.msh"
+ fine_mesh_file = "meshed_geom2.msh"
++# Study addition: the meshes are found next to this file, so main.py can be
++# started from any working directory (the published code needs the example
++# directory as the working directory).
++coarse_mesh_file = str(Path(__file__).resolve().parents[0]/Path(coarse_mesh_file))
++fine_mesh_file = str(Path(__file__).resolve().parents[0]/Path(fine_mesh_file))
+ 
+ ## #############################################################################
+ ## #############################################################################
+ 
+ 
+ 
++## ############################################################################
++## Study switches (not in the published code) #########
++## ############################################################################
++# Environment variables MANAV_*, see source/study_overrides.py; with none set
++# every setting above is the published one.
++sys.path.insert(0, str(Path(__file__).resolve().parents[2]/Path('source')))
++import study_overrides
++disp, study_suffix = study_overrides.apply(network_dict, optimizer_dict, training_dict, disp)
++# Study switch MANAV_ALPHA_CONSTRAINT (phase-field output mapping); the value above otherwise.
++numr_dict["alpha_constraint"] = study_overrides.alpha_constraint(numr_dict["alpha_constraint"])
++
+ 
+ ## ############################################################################
+ ## Setting output directory ###################################################
+@@ -126,7 +142,7 @@ model_path = PATH_ROOT/Path('hl_'+str(network_dict["hidden_layers"])+
+                             '_coeff_'+str(network_dict["init_coeff"])+
+                             '_Seed_'+str(network_dict["seed"])+
+                             '_PFFmodel_'+str(PFF_model_dict["PFF_model"])+
+-                            '_gradient_'+str(numr_dict["gradient_type"]))
++                            '_gradient_'+str(numr_dict["gradient_type"])+study_suffix)
+ model_path.mkdir(parents=True, exist_ok=True)
+ trainedModel_path = model_path/Path('best_models/')
+ trainedModel_path.mkdir(parents=True, exist_ok=True)
+@@ -143,10 +159,16 @@ with open(model_path/Path('model_settings.txt'), 'w') as file:
+     file.write(f'\nse_split: {PFF_model_dict["se_split"]}')
+     file.write(f'\ngradient_type: {numr_dict["gradient_type"]}')
+     file.write(f'\ndevice: {device}')
++    # Study addition: the study switches of this run.
++    file.write(f'\nstudy: {study_suffix} n_networks={network_dict["n_networks"]} '
++               f'stop_rule={optimizer_dict.get("stop_rule")} optim_rel_tol={optimizer_dict["optim_rel_tol"]} '
++               f'epochs_main={optimizer_dict.get("n_epochs_RPROP_main", optimizer_dict["n_epochs_RPROP"])} '
++               f'n_steps={len(disp)} save_model_every_n={training_dict["save_model_every_n"]} '
++               f'alpha_constraint={numr_dict["alpha_constraint"]}')
+ 
+ ## #############################################################################
+ ## #############################################################################
+ 
+ 
+-# logging loss to tensorboard
+-writer = SummaryWriter(model_path/Path('TBruns'))
++# logging loss to tensorboard (study addition: none with MANAV_QUIET=1)
++writer = None if study_overrides.quiet() else SummaryWriter(model_path/Path('TBruns'))
+diff --git a/source/construct_model.py b/source/construct_model.py
+index 3c60607..11e56ee 100644
+--- a/source/construct_model.py
++++ b/source/construct_model.py
+@@ -1,7 +1,7 @@
+ import torch
+ from pff_model import PFFModel
+ from material_properties import MaterialProperties
+-from network import NeuralNet, init_xavier
++from network import NeuralNet, TwoNets, init_xavier
+ 
+ def construct_model(PFF_model_dict, mat_prop_dict, network_dict, domain_extrema, device):
+     # Phase field model
+@@ -15,13 +15,22 @@ def construct_model(PFF_model_dict, mat_prop_dict, network_dict, domain_extrema,
+                                 w1 = torch.tensor(mat_prop_dict["w1"], device=device), 
+                                 l0 = torch.tensor(mat_prop_dict["l0"], device=device))
+ 
+-    # Neural network
+-    network = NeuralNet(input_dimension=domain_extrema.shape[0], 
+-                        output_dimension=domain_extrema.shape[0]+1,
+-                        n_hidden_layers=network_dict["hidden_layers"],
+-                        neurons=network_dict["neurons"],
+-                        activation=network_dict["activation"],
+-                        init_coeff=network_dict["init_coeff"])
++    # Neural network.  network_dict["n_networks"] = 2 builds the two
++    # independent networks of Manav et al., Appendix A (each with the given
++    # hidden layers and neurons); 1 (default) is the published single network.
++    if network_dict.get("n_networks", 1) == 2:
++        network = TwoNets(input_dimension=domain_extrema.shape[0],
++                          n_hidden_layers=network_dict["hidden_layers"],
++                          neurons=network_dict["neurons"],
++                          activation=network_dict["activation"],
++                          init_coeff=network_dict["init_coeff"])
++    else:
++        network = NeuralNet(input_dimension=domain_extrema.shape[0], 
++                            output_dimension=domain_extrema.shape[0]+1,
++                            n_hidden_layers=network_dict["hidden_layers"],
++                            neurons=network_dict["neurons"],
++                            activation=network_dict["activation"],
++                            init_coeff=network_dict["init_coeff"])
+     torch.manual_seed(network_dict["seed"])
+     init_xavier(network)
+ 
+diff --git a/source/fit.py b/source/fit.py
+index e305223..89bd9c7 100644
+--- a/source/fit.py
++++ b/source/fit.py
+@@ -1,3 +1,4 @@
++import os
+ import torch
+ import numpy as np
+ from pathlib import Path
+@@ -27,17 +28,137 @@ class EarlyStopping:
+                 self.early_stop = True
+ 
+ 
++class SolutionStopping:
++    '''
++    Study addition, not part of the published code:
++    stop a load step when the phase field has reached its fixed point.
++
++    Every check_every epochs the nodal phase field is compared with the
++    previous check, delta_k = max |alpha_k - alpha_{k-1}|.  With the
++    contraction estimate rho = max(delta_k/delta_{k-1}, delta_{k-1}/delta_{k-2})
++    the remaining change is estimated as delta_k*rho/(1-rho) (infinite for
++    rho >= 1).  The step ends when delta_k and this estimate are both <= tol,
++    after at least min_checks checks.  This is a simplified form of the rate
++    test of tmcore (solver/convergence.py, rate_decision: same rate estimate
++    and error estimate), with the max norm only, a fixed tolerance, and
++    without tmcore's relative threshold, noise clause and drift windows; one
++    "iteration" here is check_every epochs of the joint descent instead of
++    one alternation.
++    '''
++    def __init__(self, check_every, tol, min_checks=3):
++        self.check_every = int(check_every)
++        self.tol = float(tol)
++        self.min_checks = int(min_checks)
++        self.prev = None
++        self.deltas = []
++        self.err = float("inf")
++        self.stop = False
++
++    def __call__(self, alpha_nodes):
++        current = alpha_nodes.detach().clone()
++        if self.prev is not None:
++            self.deltas.append(float(torch.max(torch.abs(current - self.prev))))
++            if len(self.deltas) >= 3:
++                d0, d1, d2 = self.deltas[-3:]
++                if d2 == 0.0:
++                    self.err = 0.0
++                else:
++                    rho = max(d2/d1 if d1 > 0 else float("inf"), d1/d0 if d0 > 0 else float("inf"))
++                    self.err = d2*rho/(1.0-rho) if rho < 1.0 else float("inf")
++                if len(self.deltas) >= self.min_checks and d2 <= self.tol and self.err <= self.tol:
++                    self.stop = True
++        self.prev = current
++
++
++
++# Criterion keys of our paper's L-panel scheme config
++# (configs/network/lpanel_adaptive_scheme.toml of the solver repository, the values
++# load_config resolves); l0 is replaced by the l0 of the problem
++# (matprop.l0), as in the finite element reference of Appendix B.
++OURS_KEYS = {
++    "fixed_load_am_abs_tol_avg": 5.893067617432706e-06,
++    "fixed_load_am_abs_tol_max": 0.002580195665359497,
++    "fixed_load_am_convergence_mode": "rate",
++    "fixed_load_am_drift_alpha_floor": 0.01,
++    "fixed_load_am_drift_rel": 0.01,
++    "fixed_load_am_drift_window": 5,
++    "fixed_load_am_rel_increment_tol": 1e-06,
++    "fixed_load_am_stall_cap": 30,
++    "fixed_load_am_trend_alpha": 0.01,
++    "fixed_load_am_trend_eps_l0sq": 0.0003,
++    "fixed_load_am_trend_gate": True,
++    "fixed_load_am_trend_window": 8,
++}
++
++
++class OursStopping:
++    '''
++    Study addition, not part of the published code: the stopping
++    rule of our paper (tm_convergence.AMConvergenceTracker, trend gate with
++    drift, rate and absolute clauses and the stall cap), unchanged.  One
++    "alternation" of the rule is check_every epochs of the joint descent; the
++    rule sees the nodal phase field (float64) and the committed field of the
++    previous step (hist_alpha).  As in our solver, the first check of a step
++    has no previous iterate and is never accepted.
++    '''
++    def __init__(self, check_every, l0, T_conn, area_T, hist_alpha):
++        import types
++        from tm_convergence import AMConvergenceTracker
++        self.check_every = int(check_every)
++        cfg = types.SimpleNamespace(**OURS_KEYS)
++        cfg.l0 = float(l0)
++        self.tracker = AMConvergenceTracker(cfg)
++        self.conn = T_conn.detach().to("cpu", torch.long)
++        self.area = area_T.detach().to("cpu", torch.float64)
++        self.old = hist_alpha.detach().to("cpu", torch.float64).reshape(-1)
++        self.nv = self.old.shape[0]
++        self.stop = False
++        self.accepted_by = ""
++        self.last = {}
++
++    def __call__(self, alpha_nodes):
++        eff = alpha_nodes.detach().to("cpu", torch.float64).reshape(-1)
++        res = self.tracker.evaluate(eff, self.old, self.conn, self.area, self.nv)
++        self.tracker.remember(eff)
++        rec = self.tracker.trend_record
++        self.last = res
++        if res["converged"]:
++            self.stop = True
++            self.accepted_by = (rec[-1] if rec and rec[-1] else "accept")
++        return res
+ 
+-def fit(field_comp, training_set_collocation, T_conn, area_T, hist_alpha, matprop, pffmodel, 
++
++def _batches(training_set_collocation):
++    '''
++    Study addition (performance only): the batches of the data loader, built
++    once per call instead of once per epoch.  With shuffle=False (a
++    SequentialSampler, as in every example, with one batch holding all
++    points) every epoch sees the same batch in the same order, so the values
++    are identical.  Building that batch point by point from the TensorDataset
++    took about 0.2 s per epoch for the 34 149 points of the L-panel (CPU
++    tensors, 10-17), more than the training step itself on the GPU.  Nothing
++    in the training changes the batch in place (the distance functions and
++    the initial phase field work on clones).  A shuffling loader is returned
++    unchanged.
++    '''
++    if isinstance(getattr(training_set_collocation, "sampler", None), torch.utils.data.SequentialSampler):
++        return list(training_set_collocation)
++    return training_set_collocation
++
++
++def fit(field_comp, training_set_collocation, T_conn, area_T, hist_alpha, matprop, pffmodel,
+         weight_decay, num_epochs, optimizer, intermediateModel_path=None, writer=None, training_dict={}):
+     loss_data = list()
+-    
++    # Study addition: MANAV_QUIET=1 hides the tqdm bar.
++    quiet = os.environ.get("MANAV_QUIET", "0") == "1"
++    batches = _batches(training_set_collocation)
++
+     # Loop over epochs
+     for epoch in range(num_epochs):
+-        loop = tqdm(training_set_collocation, miniters=25)
++        loop = tqdm(batches, miniters=25, disable=quiet)
+         # Loop over batches
+         for j, (inp_train, outp_train)  in enumerate(loop):
+-            
++
+             def closure():
+                 optimizer.zero_grad()
+                 if T_conn == None:
+@@ -79,15 +200,41 @@ def fit(field_comp, training_set_collocation, T_conn, area_T, hist_alpha, matpro
+ 
+ 
+ 
+-def fit_with_early_stopping(field_comp, training_set_collocation, T_conn, area_T, hist_alpha, matprop, pffmodel, 
+-                            weight_decay, num_epochs, optimizer, min_delta, intermediateModel_path=None, writer=None, training_dict={}):
++def fit_with_early_stopping(field_comp, training_set_collocation, T_conn, area_T, hist_alpha, matprop, pffmodel,
++                            weight_decay, num_epochs, optimizer, min_delta, intermediateModel_path=None, writer=None, training_dict={},
++                            stop_rule=None, stop_info=None):
+     loss_data = list()
+     early_stopping = EarlyStopping(tol_steps=10, min_delta=min_delta, device=area_T.device)
+     loss_prev = torch.tensor([0.0], device=area_T.device)
+-    
++    # Study addition: stop_rule = {"mode": "solution" | "loss", "check_every": K,
++    # "tol": tol, "min_checks": n}.  The phase field is checked every K epochs
++    # (SolutionStopping); with mode "solution" the check ends the step and the
++    # loss test is skipped, with mode "loss" it is only recorded and the
++    # published loss-plateau test ends the step.  stop_rule None is the
++    # published code.  stop_info (a dict) receives the epochs used, the reason
++    # the step ended and the check history.
++    solution_stop = None
++    stop_by_solution = False
++    if stop_rule is not None and stop_rule.get("check_every", 0) > 0 and stop_rule.get("mode") != "ours":
++        solution_stop = SolutionStopping(stop_rule["check_every"], stop_rule["tol"],
++                                         stop_rule.get("min_checks", 3))
++        stop_by_solution = stop_rule.get("mode") == "solution"
++        with torch.no_grad():
++            _, _, alpha_start = field_comp.fieldCalculation(training_set_collocation.dataset.tensors[0])
++        solution_stop(alpha_start)           # reference state: start of the step
++    ours = None
++    if stop_rule is not None and stop_rule.get("mode") == "ours":
++        ours = OursStopping(stop_rule["check_every"], matprop.l0, T_conn, area_T, hist_alpha)
++    checks = []                              # (epoch, delta, err_est, test passed)
++    reason = "max_epochs"
++    epoch = -1
++    # Study addition: MANAV_QUIET=1 hides the tqdm bar of every epoch.
++    quiet = os.environ.get("MANAV_QUIET", "0") == "1"
++    batches = _batches(training_set_collocation)
++
+     # Loop over epochs
+     for epoch in range(num_epochs):
+-        loop = tqdm(training_set_collocation, miniters=25)
++        loop = tqdm(batches, miniters=25, disable=quiet)
+         # Loop over batches
+         for j, (inp_train, outp_train)  in enumerate(loop):
+             
+@@ -123,10 +270,53 @@ def fit_with_early_stopping(field_comp, training_set_collocation, T_conn, area_T
+ 
+             loss.backward()
+             optimizer.step()
+-            
++
++        if solution_stop is not None and (epoch + 1) % solution_stop.check_every == 0:
++            # Study addition: fixed-point test on the phase field every
++            # check_every epochs (no_grad forward: the training is unchanged).
++            with torch.no_grad():
++                _, _, alpha_nodes = field_comp.fieldCalculation(inp_train)
++            solution_stop(alpha_nodes)
++            checks.append((epoch + 1, solution_stop.deltas[-1], solution_stop.err, solution_stop.stop))
++            if quiet:
++                print(f"  check epoch {epoch + 1}: delta {solution_stop.deltas[-1]:.3e} "
++                      f"err {solution_stop.err:.3e} loss {loss.item():.8f}", flush=True)
++            if stop_by_solution and solution_stop.stop:
++                reason = "solution_fixed_point"
++                break
++        if ours is not None and (epoch + 1) % ours.check_every == 0:
++            # Study addition: our paper's stopping rule (OursStopping).
++            with torch.no_grad():
++                _, _, alpha_nodes = field_comp.fieldCalculation(inp_train)
++            r = ours(alpha_nodes)
++            checks.append((epoch + 1, r["delta_max"], r["inc_max"], ours.stop))
++            if quiet:
++                print(f"  check epoch {epoch + 1}: delta {r['delta_max']:.3e} inc {r['inc_max']:.4f} "
++                      f"{ours.tracker.trend_record} loss {loss.item():.8f}", flush=True)
++            if ours.stop:
++                reason = "ours_" + ours.accepted_by
++                break
++        if stop_by_solution or ours is not None:
++            continue
+         early_stopping(loss, loss_prev)
+         if early_stopping.early_stop:
++            reason = "loss_plateau"
+             break
+         loss_prev = loss
+ 
++    if stop_info is not None:
++        # Study addition: delta_tail = change of the phase field from the last
++        # check (or the start of the step) to the end of the step, over
++        # tail_epochs epochs; it is 0 when the step ended at a check.
++        delta_tail, tail_epochs = float("nan"), 0
++        if solution_stop is not None:
++            with torch.no_grad():
++                _, _, alpha_end = field_comp.fieldCalculation(training_set_collocation.dataset.tensors[0])
++            delta_tail = float(torch.max(torch.abs(alpha_end - solution_stop.prev)))
++            tail_epochs = (epoch + 1) - (checks[-1][0] if checks else 0)
++        stop_info.update({"epochs": epoch + 1, "reason": reason,
++                          "delta_max": (solution_stop.deltas[-1] if solution_stop is not None and solution_stop.deltas
++                                        else ours.last.get("delta_max", float("nan")) if ours is not None else float("nan")),
++                          "err_est": solution_stop.err if solution_stop is not None else float("nan"),
++                          "delta_tail": delta_tail, "tail_epochs": tail_epochs, "checks": checks})
+     return loss_data
+diff --git a/source/model_train.py b/source/model_train.py
+index 1a459f3..c4a39ea 100644
+--- a/source/model_train.py
++++ b/source/model_train.py
+@@ -8,22 +8,15 @@ from input_data_from_mesh import prep_input_data
+ from fit import fit, fit_with_early_stopping
+ from optim import *
+ from plotting import plot_field
++from compute_energy import compute_energy
+ 
+-def train(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_dict, training_dict, coarse_mesh_file, fine_mesh_file, device, trainedModel_path, intermediateModel_path, writer):
+-    '''
+-    Neural network training: pretraining with a coarser mesh in the first stage before the main training proceeds.
+-    
+-    Input is prepared from the .msh file.
+-
+-    Network training to learn the solution of the BVP in step wise loading.
+-    Trained network from the previous load step is used for learning the solution
+-    in the current load step.
+ 
+-    Trained models and loss data are saved in the trainedModel_path directory.
++def pretrain(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_dict, training_dict,
++             coarse_mesh_file, device, trainedModel_path, writer):
++    '''
++    Pretraining on the coarser mesh at the first load (the published code,
++    moved unchanged into a function so that a resumed job can skip it).
+     '''
+-    
+-    ## #############################################################################
+-    # Initial training #############################################################
+     # Prepare initial input data
+     inp, T_conn, area_T, hist_alpha = prep_input_data(matprop, pffmodel, crack_dict, numr_dict, mesh_file=coarse_mesh_file, device=device)
+     outp = torch.zeros(inp.shape[0], 1).to(device)
+@@ -37,7 +30,7 @@ def train(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_
+     NNparams = field_comp.net.parameters()
+     optimizer = get_optimizer(NNparams, "LBFGS")
+     loss_data1 = fit(field_comp, training_set, T_conn, area_T, hist_alpha, matprop, pffmodel,
+-                     optimizer_dict["weight_decay"], num_epochs=n_epochs, optimizer=optimizer, 
++                     optimizer_dict["weight_decay"], num_epochs=n_epochs, optimizer=optimizer,
+                      intermediateModel_path=None, writer=writer, training_dict=training_dict)
+     loss_data = loss_data + loss_data1
+ 
+@@ -45,7 +38,7 @@ def train(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_
+     NNparams = field_comp.net.parameters()
+     optimizer = get_optimizer(NNparams, "RPROP")
+     loss_data2 = fit_with_early_stopping(field_comp, training_set, T_conn, area_T, hist_alpha, matprop, pffmodel,
+-                                         optimizer_dict["weight_decay"], num_epochs=n_epochs, optimizer=optimizer, min_delta=optimizer_dict["optim_rel_tol_pretrain"], 
++                                         optimizer_dict["weight_decay"], num_epochs=n_epochs, optimizer=optimizer, min_delta=optimizer_dict["optim_rel_tol_pretrain"],
+                                          intermediateModel_path=None, writer=writer, training_dict=training_dict)
+     loss_data = loss_data + loss_data2
+ 
+@@ -56,6 +49,31 @@ def train(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_
+     with open(trainedModel_path/Path('trainLoss_1NN_initTraining.npy'), 'wb') as file:
+         np.save(file, np.asarray(loss_data))
+ 
++def train(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_dict, training_dict, coarse_mesh_file, fine_mesh_file, device, trainedModel_path, intermediateModel_path, writer):
++    '''
++    Neural network training: pretraining with a coarser mesh in the first stage before the main training proceeds.
++    
++    Input is prepared from the .msh file.
++
++    Network training to learn the solution of the BVP in step wise loading.
++    Trained network from the previous load step is used for learning the solution
++    in the current load step.
++
++    Trained models and loss data are saved in the trainedModel_path directory.
++    '''
++    
++    ## #############################################################################
++    # Initial training #############################################################
++    # Study addition: a resumed job (completed load steps saved as
++    # trained_1NN_<j>.pt) skips the pretraining and continues after the newest
++    # completed step.
++    done = sorted(int(p.stem.split('_')[-1]) for p in trainedModel_path.glob('trained_1NN_*.pt')
++                  if p.stem.split('_')[-1].isdigit())
++    resume_from = done[-1] if done else None
++    if resume_from is None:
++        pretrain(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_dict, training_dict,
++                 coarse_mesh_file, device, trainedModel_path, writer)
++
+     ## #############################################################################
+ 
+ 
+@@ -67,14 +85,37 @@ def train(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_
+     outp = torch.zeros(inp.shape[0], 1).to(device)
+     training_set = DataLoader(torch.utils.data.TensorDataset(inp, outp), batch_size=inp.shape[0], shuffle=False)
+ 
++    # Study addition: continue after the newest completed load step (a job
++    # stopped by a time limit is resubmitted unchanged).  The irreversibility
++    # history of the next step is the phase field of the saved network, as in
++    # the loop below.
++    stop_rule = optimizer_dict.get("stop_rule")
++    log_path = trainedModel_path.parent/Path('step_log.csv')
++    checks_path = trainedModel_path.parent/Path('checks.csv')
++    if resume_from is not None:
++        field_comp.net.load_state_dict(torch.load(trainedModel_path/Path('trained_1NN_' + str(resume_from) + '.pt'),
++                                                  map_location=device))
++        hist_alpha = field_comp.update_hist_alpha(inp)
++        # Rows of a step that was interrupted after its log was written but
++        # before its network was saved are dropped (the step is recomputed).
++        for path in (log_path, checks_path):
++            if path.exists():
++                lines = path.read_text().splitlines(keepends=True)
++                path.write_text(''.join(lines[:1] + [l for l in lines[1:] if int(l.split(',')[0]) <= resume_from]))
++        print(f'resumed after load step {resume_from}')
++
+     # solve BVP by step wise loading.
+     for j, disp_i in enumerate(disp):
++        if resume_from is not None and j <= resume_from:
++            continue
+         field_comp.lmbda = torch.tensor(disp_i).to(device)
+-        print(f'idx: {j}; displacement: {field_comp.lmbda}')
++        print(f'idx: {j}; displacement: {field_comp.lmbda}', flush=True)
+         loss_data = list()
++        stop_info = {"epochs": 0, "reason": "none", "delta_max": float("nan"), "err_est": float("nan"),
++                     "delta_tail": float("nan"), "tail_epochs": 0, "checks": []}
+ 
+         start = time.time()
+-        
++
+         if j == 0 or optimizer_dict["n_epochs_LBFGS"] > 0:
+             n_epochs = max(optimizer_dict["n_epochs_LBFGS"], 1)
+             NNparams = field_comp.net.parameters()
+@@ -85,16 +126,41 @@ def train(field_comp, disp, pffmodel, matprop, crack_dict, numr_dict, optimizer_
+             loss_data = loss_data + loss_data1
+ 
+         if optimizer_dict["n_epochs_RPROP"] > 0:
+-            n_epochs = optimizer_dict["n_epochs_RPROP"]
++            # Study addition: the main steps may allow more epochs than the
++            # pretraining (n_epochs_RPROP_main, used with the solution rule).
++            n_epochs = optimizer_dict.get("n_epochs_RPROP_main", optimizer_dict["n_epochs_RPROP"])
+             NNparams = field_comp.net.parameters()
+             optimizer = get_optimizer(NNparams, "RPROP")
+             loss_data2 = fit_with_early_stopping(field_comp, training_set, T_conn, area_T, hist_alpha, matprop, pffmodel,
+                                                  optimizer_dict["weight_decay"], num_epochs=n_epochs, optimizer=optimizer, min_delta=optimizer_dict["optim_rel_tol"],
+-                                                 intermediateModel_path=intermediateModel_path, writer=writer, training_dict=training_dict)
++                                                 intermediateModel_path=intermediateModel_path, writer=writer, training_dict=training_dict,
++                                                 stop_rule=stop_rule, stop_info=stop_info)
+             loss_data = loss_data + loss_data2
+ 
+         end = time.time()
+-        print(f"Execution time: {(end-start)/60:.03f}minutes")
++        print(f"Execution time: {(end-start)/60:.03f}minutes", flush=True)
++
++        # Study addition: energies of the converged step (with the history of
++        # this step) and how the step ended, one row per load step; the phase-
++        # field checks of the step (if any) go to checks.csv.
++        u, v, alpha = field_comp.fieldCalculation(inp)
++        E_el, E_d, E_hist = compute_energy(inp, u, v, alpha, hist_alpha, matprop, pffmodel, area_T, T_conn)
++        new_file = not log_path.exists()
++        with open(log_path, 'a') as file:
++            if new_file:
++                file.write('step,disp,epochs,reason,delta_max,err_est,delta_tail,tail_epochs,'
++                           'E_el,E_d,E_hist,alpha_max,seconds\n')
++            file.write('%d,%.10g,%d,%s,%.6g,%.6g,%.6g,%d,%.10g,%.10g,%.10g,%.6g,%.3f\n' % (
++                j, float(disp_i), stop_info["epochs"], stop_info["reason"], stop_info["delta_max"],
++                stop_info["err_est"], stop_info["delta_tail"], stop_info["tail_epochs"],
++                float(E_el), float(E_d), float(E_hist), float(alpha.max()), end - start))
++        if stop_info["checks"]:
++            new_file = not checks_path.exists()
++            with open(checks_path, 'a') as file:
++                if new_file:
++                    file.write('step,epoch,delta,err_est,test_passed\n')
++                for epoch_k, delta_k, err_k, passed_k in stop_info["checks"]:
++                    file.write('%d,%d,%.6g,%.6g,%d\n' % (j, epoch_k, delta_k, err_k, int(passed_k)))
+ 
+         hist_alpha = field_comp.update_hist_alpha(inp)
+ 
+diff --git a/source/network.py b/source/network.py
+index 005c54e..1c01a66 100644
+--- a/source/network.py
++++ b/source/network.py
+@@ -70,6 +70,29 @@ class NeuralNet(nn.Module):
+             return self.output_layer(x)
+         
+     
++class TwoNets(nn.Module):
++    """Two independent MLPs, one for the displacement components and one for
++    the phase field: the configuration of Manav et al. (2024), Appendix A
++    ("two NNs, each with 8 hidden layers and 200 neurons ... all the other
++    settings as in Section 4"; both trained simultaneously).  The output keeps
++    the layout of the single network (columns u, v, alpha), so the field
++    computation and the energy are unchanged.
++
++    Added for the stopping-criterion study; not part
++    of the published code.
++    """
++    def __init__(self, input_dimension, n_hidden_layers, neurons, activation, init_coeff=1.0):
++        super(TwoNets, self).__init__()
++        self.net_u = NeuralNet(input_dimension, input_dimension, n_hidden_layers, neurons, activation, init_coeff)
++        self.net_alpha = NeuralNet(input_dimension, 1, n_hidden_layers, neurons, activation, init_coeff)
++        # Read by init_xavier, as for NeuralNet.
++        self.name_activation = activation
++        self.init_coeff = init_coeff
++
++    def forward(self, x):
++        return torch.cat([self.net_u(x), self.net_alpha(x)], dim=1)
++
++
+ def activations(activation, init_coeff, n_hidden_layers=1):
+     if activation == 'SteepTanh':
+         activations = SteepTanh(init_coeff)
+diff --git a/source/optim.py b/source/optim.py
+index a213e4e..26afd36 100644
+--- a/source/optim.py
++++ b/source/optim.py
+@@ -1,9 +1,13 @@
++import os
+ import torch.optim as optim
+ import numpy as np
+ 
+ def get_optimizer(params, optimizer_type: str="LBFGS"):
+     if optimizer_type == "LBFGS":
+-        optimizer = optim.LBFGS(params, lr=float(0.5), max_iter=20000, max_eval=20000000, history_size=250,
++        # Study addition (smoke tests only): MANAV_LBFGS_MAX_ITER caps the
++        # L-BFGS iterations; the default is the published 20000.
++        max_iter = int(os.environ.get("MANAV_LBFGS_MAX_ITER", "20000"))
++        optimizer = optim.LBFGS(params, lr=float(0.5), max_iter=max_iter, max_eval=20000000, history_size=250,
+                              line_search_fn="strong_wolfe",
+                              tolerance_change=1.0*np.finfo(float).eps, tolerance_grad=1.0*np.finfo(float).eps)           
+     elif optimizer_type == "ADAM":
+diff --git b/source/study_overrides.py b/source/study_overrides.py
+new file mode 100644
+index 0000000..1b5be4b
+--- /dev/null
++++ b/source/study_overrides.py
+@@ -0,0 +1,108 @@
++"""Environment-variable switches for the stopping-criterion study.
++
++Added for the stopping-criterion study (not part of the published code of Manav et
++al. 2024).  With no variable set, every setting is the published one.
++
++Switches that change the computation (they appear in the output-directory name):
++    MANAV_N_NETWORKS   1: the published single network (outputs u, v, alpha);
++                       2: two independent networks, Appendix A of the paper,
++                          each with the hidden layers and neurons given on the
++                          command line, trained simultaneously.
++    MANAV_STOP         loss:     the published loss-plateau test (fit.EarlyStopping);
++                       solution: fixed-point test on the phase field
++                                 (fit.SolutionStopping), main load steps only.
++                       ours:     the stopping rule of our paper (fit.OursStopping,
++                                 tm_convergence.py), main load steps only.
++    MANAV_STOP_EVERY   epochs between two phase-field checks (solution, ours), default 100.
++    MANAV_STOP_TOL     tolerance on the change of the phase field and on the
++                       estimated remaining change (solution), default 1e-3.
++    MANAV_MAX_EPOCHS   epoch cap of a main load step (solution, ours), default 50000
++                       (the published cap is 10000 for every RPROP stage).
++    MANAV_REL_TOL      replaces optim_rel_tol of the loss test (for example the
++                       5e-6 stated in the paper; the published configs use 5e-7).
++    MANAV_N_STEPS      run only the first N load steps.
++    MANAV_EPOCH_CAP    caps every RPROP stage, pretraining included (smoke tests).
++    MANAV_LBFGS_MAX_ITER  caps the L-BFGS iterations, read in optim.py (smoke tests).
++    MANAV_TAG          extra suffix of the output directory.
++    MANAV_ALPHA_CONSTRAINT  phase-field output mapping, replaces
++                       numr_dict["alpha_constraint"] of the config: 'nonsmooth'
++                       (the published NonsmoothSigmoid) or 'smooth' (torch.sigmoid,
++                       which the paper says hinders nucleation, Sec. 3.2.1).
++                       Added to test whether Appendix A could have
++                       been computed with the sigmoid; read by the configs
++                       through alpha_constraint().
++
++Switches that only add or remove output (the training is unchanged):
++    MANAV_MONITOR_EVERY  with MANAV_STOP=loss: record the phase-field change
++                       every N epochs (checks.csv) without using it to stop.
++    MANAV_SAVE_EVERY   replaces save_model_every_n (intermediate networks,
++                       published 100; 0 = none).  A 8x400 network is 4.5 MB,
++                       so the published setting writes 45 MB per 1000 epochs.
++    MANAV_QUIET        1: no tqdm bar per epoch and no TensorBoard events (the
++                       loss of every epoch is still saved in trainLoss_1NN_<j>.npy).
++"""
++
++import os
++
++
++def quiet():
++    """True when MANAV_QUIET=1 (read by fit.py and the example configs)."""
++    return os.environ.get("MANAV_QUIET", "0") == "1"
++
++
++def alpha_constraint(default):
++    """Phase-field output mapping: MANAV_ALPHA_CONSTRAINT if set, else the config's value."""
++    value = os.environ.get("MANAV_ALPHA_CONSTRAINT", default)
++    if value not in ("smooth", "nonsmooth"):
++        raise ValueError("MANAV_ALPHA_CONSTRAINT must be 'smooth' or 'nonsmooth'")
++    return value
++
++
++def apply(network_dict, optimizer_dict, training_dict, disp):
++    """Apply the switches in place; returns (disp, output-directory suffix)."""
++    n_networks = int(os.environ.get("MANAV_N_NETWORKS", "1"))
++    stop = os.environ.get("MANAV_STOP", "loss")
++    if n_networks not in (1, 2):
++        raise ValueError("MANAV_N_NETWORKS must be 1 or 2")
++    network_dict["n_networks"] = n_networks
++    suffix = "_nets%d_stop-%s" % (n_networks, stop)
++    tol = float(os.environ.get("MANAV_STOP_TOL", "1e-3"))
++    if stop == "solution":
++        every = int(os.environ.get("MANAV_STOP_EVERY", "100"))
++        optimizer_dict["stop_rule"] = {"mode": "solution", "check_every": every, "tol": tol, "min_checks": 3}
++        optimizer_dict["n_epochs_RPROP_main"] = int(os.environ.get("MANAV_MAX_EPOCHS", "50000"))
++        suffix += "_every%d_tol%g_max%d" % (every, tol, optimizer_dict["n_epochs_RPROP_main"])
++    elif stop == "ours":
++        every = int(os.environ.get("MANAV_STOP_EVERY", "100"))
++        optimizer_dict["stop_rule"] = {"mode": "ours", "check_every": every}
++        optimizer_dict["n_epochs_RPROP_main"] = int(os.environ.get("MANAV_MAX_EPOCHS", "50000"))
++        suffix += "_every%d_max%d" % (every, optimizer_dict["n_epochs_RPROP_main"])
++    elif stop == "loss":
++        # Monitoring only: the same fixed-point quantities are recorded, the
++        # loss-plateau test still ends the step (no suffix: same computation).
++        monitor = int(os.environ.get("MANAV_MONITOR_EVERY", "0"))
++        if monitor > 0:
++            optimizer_dict["stop_rule"] = {"mode": "loss", "check_every": monitor, "tol": tol, "min_checks": 3}
++    else:
++        raise ValueError("MANAV_STOP must be 'loss', 'solution' or 'ours'")
++    if "MANAV_REL_TOL" in os.environ:
++        optimizer_dict["optim_rel_tol"] = float(os.environ["MANAV_REL_TOL"])
++        suffix += "_reltol%g" % optimizer_dict["optim_rel_tol"]
++    if "MANAV_EPOCH_CAP" in os.environ:
++        cap = int(os.environ["MANAV_EPOCH_CAP"])
++        optimizer_dict["n_epochs_RPROP"] = min(optimizer_dict["n_epochs_RPROP"], cap)
++        if "n_epochs_RPROP_main" in optimizer_dict:
++            optimizer_dict["n_epochs_RPROP_main"] = min(optimizer_dict["n_epochs_RPROP_main"], cap)
++        suffix += "_cap%d" % cap
++    if "MANAV_LBFGS_MAX_ITER" in os.environ:
++        suffix += "_lbfgs%d" % int(os.environ["MANAV_LBFGS_MAX_ITER"])
++    if "MANAV_SAVE_EVERY" in os.environ:
++        training_dict["save_model_every_n"] = int(os.environ["MANAV_SAVE_EVERY"])
++    if "MANAV_N_STEPS" in os.environ:
++        disp = disp[:int(os.environ["MANAV_N_STEPS"])]
++    if os.environ.get("MANAV_TAG"):
++        suffix += "_" + os.environ["MANAV_TAG"]
++    if "MANAV_ALPHA_CONSTRAINT" in os.environ:
++        # Own output directory, so that a run never resumes from one with the other mapping.
++        suffix += "_alpha-%s" % alpha_constraint("nonsmooth")
++    return disp, suffix
+diff --git b/source/tm_convergence.py b/source/tm_convergence.py
+new file mode 100644
+index 0000000..47602a9
+--- /dev/null
++++ b/source/tm_convergence.py
+@@ -0,0 +1,405 @@
++# Copy of src/tmcore/solver/convergence.py of the solver repository of our paper
++# (the version used for the article), added to the
++# study code so that MANAV_STOP=ours uses the stopping rule of our paper
++# unchanged.  Do not edit; copy again if tmcore changes.
++
++"""AM convergence criteria: rate decision, drift window, process-zone drift,
++and the optional trend gate.
++
++Components: the rate decision with the absolute-tolerance ("noise") clause,
++the window drift of inc_max and the process-zone relative drift.
++
++The numeric tolerances (iteration cap, absolute tolerances, process-zone
++tolerance and alpha floor, rate mode on/off) are configuration values.
++The first AM iteration has no predecessor: its deltas are
++NaN and it can never converge (production behaviour).
++
++Trend gate (``fixed_load_am_trend_gate``).  Two weaknesses of
++the base decision in the network solver were measured: (A) in the slow
++passage before a crack jump the changes between alternations are small, so
++the absolute-tolerance ("noise") clause accepts while the process zone is
++still growing steadily (notched specimen in shear: the jump came one load step late); (B) the
++phase block sometimes returns its start parameters exactly ("stall"), and a
++zero change carries no information about convergence.  With the gate on:
++  - a stalled alternation (effective trial damage bit-identical to the
++    previous one) enters no sequence; it inherits the decision of the last
++    moving alternation, and ``fixed_load_am_stall_cap`` stalls in a row
++    accept anyway ("cap": convergence undecided, logged);
++  - on a moving alternation the noise clause may accept only when the
++    process-zone increment of the last ``fixed_load_am_trend_window`` moving
++    alternations shows no trend (trend_detected: a monotone run, or a
++    Mann-Kendall trend at the two-sided level ``fixed_load_am_trend_alpha``,
++    each larger than ``fixed_load_am_trend_eps_l0sq`` * l0^2 in size); the
++    rate clause accepts as before;
++  - the drift tests (i) and (ii) compare with the moving entry ``window``
++    back, or with the first moving entry of the step while fewer exist.
++The decision path of each evaluation is kept in ``trend_record`` and written
++to <run-dir>/trend_gate.csv by the simulation loop.  The initial
++RPROP step of the phase block (1e-8) is the configuration value
++separate_phase_lr.
++"""
++
++import math
++
++import torch
++
++
++def vertex_elem_means(vertex_vec, conn):
++    """Per-element mean of a vertex field over each triangle's 3 vertices."""
++    return vertex_vec[conn].mean(dim=1)
++
++
++def elem_wmean(values_elem, area_T):
++    """Area-weighted mean of a per-element scalar field."""
++    return (values_elem * area_T).sum() / area_T.sum()
++
++
++# Exact null distributions of the Mann-Kendall statistic, cached per n.
++_KENDALL_NULL = {}
++
++
++def kendall_null(n):
++    """Exact null distribution {S: probability} of the Mann-Kendall statistic
++    S = sum_{i<j} sign(x_j - x_i) for n exchangeable distinct values.
++
++    S = C(n, 2) - 2 * (number of inversions), and the inversion counts of the
++    n! orderings are the Mahonian numbers: the coefficients of
++    prod_{k=1}^{n-1} (1 + q + ... + q^k)."""
++    if n not in _KENDALL_NULL:
++        counts = [1]
++        for k in range(1, n):
++            grown = [0] * (len(counts) + k)
++            for i, c in enumerate(counts):
++                for j in range(k + 1):
++                    grown[i + j] += c
++            counts = grown
++        total, pairs = math.factorial(n), n * (n - 1) // 2
++        _KENDALL_NULL[n] = {pairs - 2 * inv: c / total for inv, c in enumerate(counts)}
++    return _KENDALL_NULL[n]
++
++
++def mann_kendall(values):
++    """(S, two-sided p, Sen slope) of a short sequence (oldest first).
++
++    p is the exact probability, for exchangeable values (noise around a
++    fixed point), of |S| at least as large as observed; ties count zero in S.
++    The Sen slope is the median of the pairwise slopes (x_j - x_i) / (j - i)."""
++    n = len(values)
++    if n < 2:
++        return 0, 1.0, 0.0
++    s, slopes = 0, []
++    for i in range(n - 1):
++        for j in range(i + 1, n):
++            d = values[j] - values[i]
++            s += (d > 0) - (d < 0)
++            slopes.append(d / (j - i))
++    p = sum(prob for value, prob in kendall_null(n).items() if abs(value) >= abs(s))
++    slopes.sort()
++    mid = len(slopes) // 2
++    sen = slopes[mid] if len(slopes) % 2 else 0.5 * (slopes[mid - 1] + slopes[mid])
++    return s, min(1.0, p), sen
++
++
++def creep_detected(proc, creep_n, creep_eps):
++    """Monotone creep of the process-zone increment over the last moving alternations.
++
++    ``proc`` holds inc_proc of the moving alternations of the step (oldest
++    first).  The last min(creep_n, len - 1) successive changes are examined:
++    creep means they all have the same strict sign and their sum exceeds
++    ``creep_eps`` (mm^2) in magnitude.  Under pure noise around a fixed point
++    (independent values) n same-sign changes have probability 2 / (n + 1)!,
++    so a monotone run is evidence of a systematic drift; the size floor
++    ignores monotone tails too small to matter for the crack."""
++    if creep_n <= 0 or len(proc) < 2:
++        return False
++    tail = proc[-1 - min(creep_n, len(proc) - 1):]
++    changes = [b - a for a, b in zip(tail[:-1], tail[1:])]
++    same_sign = all(c > 0.0 for c in changes) or all(c < 0.0 for c in changes)
++    return bool(same_sign and abs(sum(changes)) > creep_eps)
++
++
++def trend_detected(proc, trend_m, trend_alpha, eps):
++    """Trend of the process-zone increment over the last trend_m moving values.
++
++    Returns (trend, info) with info = {n, s, p, sen_size}.  A trend is either
++    a monotone run of changes whose sum exceeds ``eps`` (mm^2) in size
++    (creep_detected; it also covers the first alternations of a step, where
++    no Mann-Kendall level is reachable), or a Mann-Kendall trend at the
++    two-sided level ``trend_alpha`` whose Sen slope times (n - 1) exceeds
++    ``eps``.  With n = 8, alpha = 0.01 the latter means at most 3 inversions
++    among the 28 pairs, so a single reversed change no longer hides a creep,
++    while noise is vetoed with probability below 1 %."""
++    tail = list(proc[-int(trend_m):])
++    n = len(tail)
++    info = {"n": n, "s": 0, "p": 1.0, "sen_size": 0.0}
++    if n < 2:
++        return False, info
++    if creep_detected(tail, n - 1, eps):
++        s, p, sen = mann_kendall(tail)
++        info.update(s=s, p=p, sen_size=abs(sen) * (n - 1))
++        return True, info
++    s, p, sen = mann_kendall(tail)
++    size = abs(sen) * (n - 1)
++    info.update(s=s, p=p, sen_size=size)
++    return bool(p <= trend_alpha and size > eps), info
++
++
++def rate_decision(delta_max_seq, delta_avg_seq, inc_max, inc_avg, r, tol_max, tol_avg):
++    """Rate-based AM convergence decision (rate mode).
++
++    delta_*_seq are the per-iteration deltas (the first NaN iteration is
++    excluded by the caller).  Per norm n in {max, avg}:
++      rho_i    = delta_i / delta_{i-1}          (i >= 2)
++      rhohat_i = rho_2                          (i == 2)
++                 max(rho_i, rho_{i-1})          (i >= 3)
++      err_i    = delta_i * rhohat / (1-rhohat)  (rhohat < 1) else +inf
++      thr_i    = max(r * inc_i, tol)
++    converged_rate requires i >= 2 and err_i <= thr_i for both norms;
++    converged_noise requires delta_i <= tol for both norms.
++    """
++    i = len(delta_max_seq)  # current iteration index (>= 1)
++    out = {}
++    converged_rate = (i >= 2)
++    converged_noise = (
++        (i >= 1)
++        and delta_max_seq[-1] <= tol_max
++        and delta_avg_seq[-1] <= tol_avg
++    )
++    for nm, dseq, inc, tol in (
++        ("max", delta_max_seq, inc_max, tol_max),
++        ("avg", delta_avg_seq, inc_avg, tol_avg),
++    ):
++        di = dseq[-1]
++        if i >= 2:
++            dprev = dseq[-2]
++            rho_i = (di / dprev) if dprev > 0.0 else float("inf")
++        else:
++            rho_i = float("nan")
++        if i == 2:
++            rhohat_i = rho_i
++        elif i >= 3:
++            dprev2 = dseq[-3]
++            rho_prev = (dseq[-2] / dprev2) if dprev2 > 0.0 else float("inf")
++            rhohat_i = max(rho_i, rho_prev)
++        else:
++            rhohat_i = float("nan")
++        if math.isnan(rhohat_i) or rhohat_i >= 1.0:
++            err_i = float("inf")
++        else:
++            err_i = di * rhohat_i / (1.0 - rhohat_i)
++        thr_i = max(r * inc, tol)
++        out["rho_" + nm] = rho_i
++        out["rhohat_" + nm] = rhohat_i
++        out["err_est_" + nm] = err_i
++        out["thr_" + nm] = thr_i
++        if not (err_i <= thr_i):
++            converged_rate = False
++    out["converged_rate"] = bool(converged_rate)
++    out["converged_noise"] = bool(converged_noise)
++    out["converged"] = bool(converged_rate or converged_noise)
++    return out
++
++
++class AMConvergenceTracker:
++    """Stateful convergence bookkeeping over one load step's AM iterations."""
++
++    def __init__(self, config):
++        self.config = config
++        self.delta_max_seq = []
++        self.delta_avg_seq = []
++        self.inc_max_seq = []
++        self.inc_proc_seq = []
++        self._prev_eff_p2 = None
++        # Trend gate state (module docstring): consecutive stalls, decision of
++        # the last moving alternation, and the record of the last evaluation.
++        self._stall_run = 0
++        self._last_moving_ok = False
++        self.trend_record = None
++
++    def remember(self, eff_p2):
++        """Store this iteration's effective trial alpha for the next delta."""
++        self._prev_eff_p2 = eff_p2
++
++    def restart_after_mechanics_jump(self):
++        """Clear AM convergence memory after mechanics network reinitialization.
++
++        Discard the old rate/drift windows, but retain the triggering trial
++        alpha as the next delta's reference (``am_eff_p2_prev`` is kept for
++        this comparison after the mechanics restart).
++        """
++
++        self.delta_max_seq.clear()
++        self.delta_avg_seq.clear()
++        self.inc_max_seq.clear()
++        self.inc_proc_seq.clear()
++
++    def thresholds(self, inc_max, inc_avg):
++        r = float(self.config.fixed_load_am_rel_increment_tol)
++        thr_max = max(r * inc_max, float(self.config.fixed_load_am_abs_tol_max))
++        thr_avg = max(r * inc_avg, float(self.config.fixed_load_am_abs_tol_avg))
++        return thr_max, thr_avg
++
++    def evaluate(self, eff_p2, old_p2, conn, area_T, vertex_count):
++        """Convergence decision for one AM iteration.
++
++        eff_p2: effective trial alpha of this iteration (detached, (n_p2,));
++        the previous iteration's value is kept by remember().  old_p2 is the
++        committed P2 alpha.  With ``fixed_load_am_trend_gate`` the decision of
++        the trend gate is returned (module docstring), otherwise the base
++        decision.
++        """
++        if getattr(self.config, "fixed_load_am_trend_gate", False):
++            return self._evaluate_trend_gate(eff_p2, old_p2, conn, area_T, vertex_count)
++        return self._evaluate_base(eff_p2, old_p2, conn, area_T, vertex_count)
++
++    def _evaluate_trend_gate(self, eff_p2, old_p2, conn, area_T, vertex_count):
++        """Trend-gate decision (module docstring).
++
++        The base evaluation runs unchanged for the logged quantities; a stalled
++        alternation is taken back out of its sequences afterwards, and the
++        decision is rebuilt from the moving alternations.  ``trend_record``
++        receives (stalled, stall_run, n, mk_s, mk_p, sen_size_l0sq, trend,
++        rate, noise, drift_ok, accepted_by) for trend_gate.csv.  The stall
++        run is not reset by a mechanics restart (only the sequences are)."""
++        cfg = self.config
++        prev = self._prev_eff_p2
++        stalled = prev is not None and bool(torch.equal(eff_p2, prev))
++        if stalled:
++            saved = (list(self.delta_max_seq), list(self.delta_avg_seq),
++                     list(self.inc_max_seq), list(self.inc_proc_seq))
++        result = self._evaluate_base(eff_p2, old_p2, conn, area_T, vertex_count)
++        result["trend"] = False
++        if stalled:
++            # No information: restore the sequences, keep the last decision, and
++            # accept anyway once the stall run reaches the cap.
++            self.delta_max_seq[:], self.delta_avg_seq[:], self.inc_max_seq[:], self.inc_proc_seq[:] = saved
++            if not self.delta_max_seq:          # right after a mechanics restart
++                self._last_moving_ok = False
++            self._stall_run += 1
++            inherited = bool(self._last_moving_ok)
++            capped = self._stall_run >= int(cfg.fixed_load_am_stall_cap)
++            result["converged"] = bool(inherited or capped)
++            result["stalled"] = True
++            self.trend_record = (1, self._stall_run, "", "", "", "", "", "", "", "",
++                                 "inherit" if inherited else ("cap" if capped else ""))
++            return result
++        self._stall_run = 0
++        result["stalled"] = False
++        if prev is None:
++            # First alternation of the step: no change yet, never converged.
++            self.trend_record = (0, 0, "", "", "", "", "", "", "", "", "")
++            return result
++        window = int(cfg.fixed_load_am_drift_window)
++        incmax, incproc = self.inc_max_seq, self.inc_proc_seq
++        if len(incmax) < 2:
++            drift_ok = False                     # the drift needs two moving entries
++        else:
++            # Moving entry `window` back, or the first one of the step while fewer exist.
++            ref = -1 - window if len(incmax) > window else 0
++            drift_i = abs(incmax[-1] - incmax[ref]) <= result["thr_max"]
++            diff = abs(incproc[-1] - incproc[ref])
++            if incproc[-1] > 0.0:
++                rel = diff / incproc[-1]
++            else:
++                rel = 0.0 if diff == 0.0 else float("inf")
++            drift_ok = drift_i and rel <= float(cfg.fixed_load_am_drift_rel)
++        l0sq = float(cfg.l0) ** 2
++        trend, info = trend_detected(incproc, int(cfg.fixed_load_am_trend_window),
++                                     float(cfg.fixed_load_am_trend_alpha),
++                                     float(cfg.fixed_load_am_trend_eps_l0sq) * l0sq)
++        rate_ok = bool(result["converged_rate"])
++        noise_ok = bool(result["converged_noise"]) and not trend
++        result["trend"] = trend
++        result["converged"] = bool(drift_ok and (rate_ok or noise_ok))
++        self._last_moving_ok = bool(result["converged"])
++        accepted_by = ("rate" if rate_ok else "noise") if result["converged"] else ""
++        self.trend_record = (0, 0, info["n"], info["s"], "%.3g" % info["p"],
++                             "%.3g" % (info["sen_size"] / l0sq), int(trend),
++                             int(bool(result["converged_rate"])), int(bool(result["converged_noise"])),
++                             int(drift_ok), accepted_by)
++        return result
++
++    def _evaluate_base(self, eff_p2, old_p2, conn, area_T, vertex_count):
++        """Base convergence decision (rate or base mode, drift tests)."""
++        prev_eff_p2 = self._prev_eff_p2
++        cfg = self.config
++        eff_v = eff_p2[:vertex_count]
++        old_v = old_p2[:vertex_count]
++        inc_max = float(torch.max(eff_p2 - old_p2).detach().cpu())
++        _inc_elem = vertex_elem_means(eff_v, conn) - vertex_elem_means(old_v, conn)
++        inc_avg = float(elem_wmean(torch.clamp(_inc_elem, min=0.0), area_T).cpu())
++        thr_max, thr_avg = self.thresholds(inc_max, inc_avg)
++
++        result = {
++            "inc_max": inc_max, "inc_avg": inc_avg,
++            "thr_max": thr_max, "thr_avg": thr_avg,
++            "delta_max": float("nan"), "delta_max_vertex": float("nan"),
++            "delta_avg": float("nan"),
++            "converged_base": False, "converged": False,
++            "rho_max": float("nan"), "rho_avg": float("nan"),
++            "rhohat_max": float("nan"), "rhohat_avg": float("nan"),
++            "err_est_max": float("nan"), "err_est_avg": float("nan"),
++            "converged_rate": False, "converged_noise": False,
++            "drift_max": float("nan"), "inc_proc": float("nan"),
++            "drift_proc_rel": float("nan"),
++        }
++        if prev_eff_p2 is not None:
++            delta_p2 = torch.abs(eff_p2 - prev_eff_p2)
++            delta_max = float(torch.max(delta_p2).detach().cpu())
++            _delta_elem = torch.abs(
++                vertex_elem_means(eff_v, conn)
++                - vertex_elem_means(prev_eff_p2[:vertex_count], conn)
++            )
++            delta_avg = float(elem_wmean(_delta_elem, area_T).cpu())
++            result["delta_max"] = delta_max
++            result["delta_max_vertex"] = float(torch.max(delta_p2[:vertex_count]).detach().cpu())
++            result["delta_avg"] = delta_avg
++            result["converged_base"] = bool(delta_max <= thr_max and delta_avg <= thr_avg)
++            converged = result["converged_base"]
++            if cfg.fixed_load_am_convergence_mode == "rate":
++                self.delta_max_seq.append(delta_max)
++                self.delta_avg_seq.append(delta_avg)
++                _rate = rate_decision(
++                    self.delta_max_seq, self.delta_avg_seq,
++                    inc_max, inc_avg, float(cfg.fixed_load_am_rel_increment_tol),
++                    float(cfg.fixed_load_am_abs_tol_max),
++                    float(cfg.fixed_load_am_abs_tol_avg),
++                )
++                for key in ("rho_max", "rho_avg", "rhohat_max", "rhohat_avg",
++                            "err_est_max", "err_est_avg",
++                            "converged_rate", "converged_noise"):
++                    result[key] = _rate[key]
++                converged = _rate["converged"]
++            if cfg.fixed_load_am_drift_window > 0:
++                self.inc_max_seq.append(inc_max)
++                if len(self.inc_max_seq) > cfg.fixed_load_am_drift_window:
++                    result["drift_max"] = abs(
++                        self.inc_max_seq[-1]
++                        - self.inc_max_seq[-1 - cfg.fixed_load_am_drift_window]
++                    )
++                else:
++                    result["drift_max"] = float("inf")
++                if converged and not (result["drift_max"] <= thr_max):
++                    converged = False
++            if cfg.fixed_load_am_drift_window > 0 and cfg.fixed_load_am_drift_rel is not None:
++                _eff_el = vertex_elem_means(eff_v, conn)
++                _inc_el = torch.clamp(
++                    _eff_el - vertex_elem_means(old_v, conn), min=0.0
++                )
++                _proc = (_eff_el >= cfg.fixed_load_am_drift_alpha_floor).to(_inc_el.dtype)
++                inc_proc = float(torch.sum(area_T * _inc_el * _proc).detach().cpu())
++                result["inc_proc"] = inc_proc
++                self.inc_proc_seq.append(inc_proc)
++                if len(self.inc_proc_seq) > cfg.fixed_load_am_drift_window:
++                    _ref = self.inc_proc_seq[-1 - cfg.fixed_load_am_drift_window]
++                    _diff = abs(inc_proc - _ref)
++                    if inc_proc > 0.0:
++                        result["drift_proc_rel"] = _diff / inc_proc
++                    else:
++                        result["drift_proc_rel"] = 0.0 if _diff == 0.0 else float("inf")
++                else:
++                    result["drift_proc_rel"] = float("inf")
++                if converged and not (result["drift_proc_rel"] <= cfg.fixed_load_am_drift_rel):
++                    converged = False
++            result["converged"] = converged
++        return result
