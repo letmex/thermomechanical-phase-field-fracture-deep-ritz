@@ -4,6 +4,10 @@ Units: see physics.heat (energy W/m).  One sequence per load step: its
 inputs - previous temperature, boundary temperature, committed-alpha
 conductivity - are constant within a step, so repeating it in every AM
 iteration would return the same temperature bitwise.
+
+RelativeChangeEarlyStopping and the epoch loop of _fit_block are adapted from
+source/fit.py::EarlyStopping / fit of the public code of Manav et al. (2024),
+GPL-3.0.
 """
 
 import torch

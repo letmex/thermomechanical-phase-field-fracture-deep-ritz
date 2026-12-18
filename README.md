@@ -118,7 +118,7 @@ PARTICULAR PURPOSE.
 Parts of `src/tmcore` are adapted from the public code of Manav et al. (2024),
 GPL-3.0 (https://gitlab.ethz.ch/compmech/phase-field-fracture-with-pidl): the network
 classes and their initialization, the P1 gradients and stresses, the mesh reading, the
-material and AT2 model, and the displacement ansatz; the docstrings of these modules name
-the adapted functions.
+material and AT2 model, the displacement ansatz, and the early stopping and epoch loop of
+the thermal training; the docstrings of these modules name the adapted functions.
 
 Please cite the article when using the code or the data.
